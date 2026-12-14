@@ -245,6 +245,19 @@ function preserveRecipeEditState() {
   }
 }
 
+// Freezer is a built-in Pantry/List location tag: create it once if missing.
+// Runs in the background after load; harmless if it fails.
+async function ensureFreezerTag() {
+  if (state.allTags.some(t => t.namespace === 'location' && String(t.name).toLowerCase() === 'freezer')) return
+  try {
+    const saved = await db.saveTag('Freezer', 'location')
+    if (saved && !state.allTags.some(t => t.namespace === 'location' && String(t.name).toLowerCase() === 'freezer')) {
+      state.allTags.push(saved)
+      render()
+    }
+  } catch (e) { console.warn('ensureFreezerTag', e) }
+}
+
 async function addTagToItem(name, namespace, itemId) {
   // Save tag to tag library
   const savedTag = await db.saveTag(name, namespace)
@@ -299,6 +312,7 @@ async function init() {
     db.fetchGamePlans(), db.fetchFullExerciseLog(30)
   ])
   state.allTags = allTags || []
+  ensureFreezerTag()
   state.mealPlan = mealPlan || []
   state.historyLog = historyLog || []
   state.exerciseLog = exerciseLog || []
@@ -758,16 +772,8 @@ function buildClaudeContext() {
   const netCals = todayCalories() - todayBurned()
 
   // Meal plan for this week
-  const now = new Date()
-  const day = now.getDay()
-  const monday = new Date(now)
-  monday.setDate(now.getDate() - (day === 0 ? 6 : day - 1))
-  monday.setHours(0,0,0,0)
-  const weekDates = Array.from({length: 7}, (_, i) => {
-    const d = new Date(monday); d.setDate(monday.getDate() + i)
-    return d.toISOString().slice(0,10)
-  })
-  const dayNames = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun']
+  const weekDates = getWeekDates(0)
+  const dayNames = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat']
   let mealPlanText = "No meals planned this week."
   if (state.mealPlan && state.mealPlan.length > 0) {
     const weekEntries = state.mealPlan.filter(e => weekDates.includes(e.date))
@@ -3011,16 +3017,14 @@ function renderPeriodCalories() {
     (rows || '<div style="font-size:12px;color:var(--ink4);padding:4px 0 8px">Nothing to show for this period yet.</div>')
 }
 
+// Weeks run Sunday → Saturday. Noon-anchored and formatted as local Y-M-D so
+// DST changes and late-evening UTC rollover can't shift a day.
 function getWeekDates(offset) {
   const now = new Date()
-  const day = now.getDay()
-  const monday = new Date(now)
-  monday.setDate(now.getDate() - (day === 0 ? 6 : day - 1) + (offset * 7))
-  monday.setHours(0,0,0,0)
+  const sunday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - now.getDay() + (offset * 7), 12)
   return Array.from({length: 7}, (_, i) => {
-    const d = new Date(monday)
-    d.setDate(monday.getDate() + i)
-    return d.toISOString().slice(0,10)
+    const d = new Date(sunday.getFullYear(), sunday.getMonth(), sunday.getDate() + i, 12)
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')
   })
 }
 
@@ -3168,7 +3172,7 @@ function renderTonightCard() {
 }
 
 const MEAL_SLOTS = ['Lunch', 'Dinner']
-const DAY_NAMES = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 
 
 
@@ -3685,449 +3689,385 @@ function gpFormatTime(totalMins) {
   return hour + ':' + String(m).padStart(2, '0') + ' ' + ampm
 }
 
-async function generateGamePlan(slot, targetTime, date, recipeId, notes) {
-  console.log('generateGamePlan called:', { slot, targetTime, date, recipeId, notesLen: (notes||'').length })
-  console.trace('generateGamePlan stack')
-  var isWholeDay = slot === 'Day'
+// ── GAME PLAN PLANNER ─────────────────────────────────────────────────────────
+// One conversation with a strong model that has every recipe in full. When it
+// is ready it calls the publish_plan tool with clock times it chose itself —
+// the way a plain Claude chat does it. The app does NOT reschedule anything:
+// gpValidatePlan only checks the plan, and any problems go back to the model
+// once to fix. (Replaces generateGamePlan / gpParseConstraints /
+// gpBuildTimeline, which re-derived times with regex and laid steps end to
+// end, so nothing could overlap.)
+var GP_MODEL = 'claude-sonnet-5-5'
 
-  // Helper — build full recipe detail, trimming will happen at the end if needed
-  var recipeDetail = (entry, recipe) => {
-    var instructions = recipe?.instructions || ''
-    return '=== ' + (entry.meal_slot ? entry.meal_slot + ': ' : '') + entry.recipe_name + ' ===\n' +
-      (recipe?.ingredients ? 'Ingredients:\n' + recipe.ingredients + '\n' : '') +
-      (instructions ? 'Instructions:\n' + instructions : '')
+var GP_PUBLISH_TOOL = {
+  name: 'publish_plan',
+  description: 'Show the finished cooking timeline on the user\'s screen. Call it with the COMPLETE plan every time — the first version and every revision. You choose every clock time; the app displays them as given.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      eat_time: { type: 'string', description: 'When the food is served, like "7:00 PM".' },
+      available_windows: {
+        type: 'array',
+        description: 'Time ranges the user said they are free for hands-on work. Omit entirely if they gave no limits.',
+        items: {
+          type: 'object',
+          properties: {
+            day: { type: 'string', enum: ['day_before', 'meal_day'] },
+            start: { type: 'string', description: 'Like "5:00 PM"' },
+            end: { type: 'string', description: 'Like "7:00 PM"' }
+          },
+          required: ['day', 'start', 'end']
+        }
+      },
+      steps: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            day: { type: 'string', enum: ['day_before', 'meal_day'], description: 'The day this step STARTS.' },
+            start: { type: 'string', description: 'Clock time, like "5:40 PM".' },
+            end: { type: 'string', description: 'Clock time it finishes. An overnight step may end the next morning.' },
+            task: { type: 'string', description: 'What to do, specifically: amounts, temperatures, doneness cues.' },
+            recipe: { type: 'string', description: 'Which recipe this step belongs to.' },
+            hands_on: { type: 'boolean', description: 'true if the cook is busy for the whole step; false for oven, simmer, rise, rest, chill or marinate time.' }
+          },
+          required: ['day', 'start', 'end', 'task', 'hands_on']
+        }
+      },
+      summary: { type: 'string', description: 'One or two friendly sentences on the shape of the plan.' }
+    },
+    required: ['eat_time', 'steps']
   }
+}
 
-  let mealText = ''
+// Strict 12-hour clock parser: "7pm", "7:30 PM", "12:05 a.m." → minutes after
+// midnight. Returns null for anything else (gpParseTime returns 0, which is
+// indistinguishable from midnight).
+function gpParseClock(t) {
+  if (t == null) return null
+  var m = String(t).trim().match(/^(\d{1,2})(?::(\d{2}))?\s*([ap])\.?\s*m?\.?$/i)
+  if (!m) return null
+  var h = parseInt(m[1], 10), min = parseInt(m[2] || '0', 10)
+  if (h < 1 || h > 12 || min > 59) return null
+  if (h === 12) h = 0
+  return h * 60 + min + (m[3].toLowerCase() === 'p' ? 720 : 0)
+}
 
-  if (isWholeDay) {
-    var allEntries = state.mealPlan.filter(e => e.date === date && e.recipe_id)
-    var details = allEntries.map(entry => {
-      var recipe = state.recipes.find(r => String(r.id) === String(entry.recipe_id))
-      return recipeDetail(entry, recipe)
+// Minutes are "absolute": 0 = midnight starting the meal day; the day before
+// is negative. Labels a time with its day when it isn't on the meal day.
+function gpAbsLabel(abs) {
+  var day = Math.floor(abs / 1440)
+  return (day < 0 ? 'the day before at ' : day > 0 ? 'the day after at ' : '') + gpFormatTime(abs)
+}
+
+// "Now" in absolute minutes relative to the meal date. nowDate is injectable
+// for tests.
+function gpNowAbs(mealDate, nowDate) {
+  var now = nowDate || new Date()
+  if (!mealDate) return now.getHours() * 60 + now.getMinutes()
+  var p = String(mealDate).split('-').map(Number)
+  var mealUTC = Date.UTC(p[0], p[1] - 1, p[2])
+  var todayUTC = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())
+  var dayDiff = Math.round((mealUTC - todayUTC) / 86400000)
+  return -dayDiff * 1440 + now.getHours() * 60 + now.getMinutes()
+}
+
+// Checks a publish_plan input. Never moves a step — returns the steps sorted,
+// with absolute times, plus a list of problems written for the model to fix.
+// opts.nowAbs: steps may not start before this (omit to skip the check).
+function gpValidatePlan(plan, opts) {
+  opts = opts || {}
+  var problems = []
+  var add = function(p) { if (problems.indexOf(p) < 0) problems.push(p) }
+  var short = function(s) { var t = String(s || '').trim(); return '"' + (t.length > 60 ? t.slice(0, 57) + '...' : t) + '"' }
+  var dayOff = function(d) { return d === 'day_before' ? -1440 : 0 }
+
+  var eat = gpParseClock(plan && plan.eat_time)
+  if (eat === null) add('eat_time ' + JSON.stringify(plan && plan.eat_time) + ' is not a clock time like "7:00 PM".')
+
+  var raw = (plan && Array.isArray(plan.steps)) ? plan.steps : []
+  if (!raw.length) add('The plan has no steps.')
+  var steps = []
+  raw.forEach(function(s, i) {
+    s = s || {}
+    var name = short(s.task || ('step ' + (i + 1)))
+    var st = gpParseClock(s.start), en = gpParseClock(s.end)
+    if (st === null || en === null) { add(name + ' has an unreadable start or end time ("' + s.start + '" to "' + s.end + '"). Use times like "5:40 PM".'); return }
+    if (st === en) { add(name + ' starts and ends at the same time. Give it a real duration.'); return }
+    var a = dayOff(s.day) + st
+    var b = dayOff(s.day) + en
+    if (b < a) b += 1440  // runs past midnight (overnight marinade, dough)
+    steps.push({
+      day: s.day === 'day_before' ? 'day_before' : 'meal_day',
+      startAbs: a, endAbs: b,
+      task: String(s.task || '').trim(),
+      recipe: s.recipe ? String(s.recipe).trim() : '',
+      hands_on: s.hands_on !== false
     })
-    mealText = details.join('\n\n')
-  } else {
-    var slotEntries = state.mealPlan.filter(e => e.date === date && e.meal_slot === slot && e.recipe_id)
-    var details = slotEntries.map(entry => {
-      var recipe = state.recipes.find(r => String(r.id) === String(entry.recipe_id))
-      return recipeDetail(entry, recipe)
+  })
+  steps.sort(function(x, y) { return x.startAbs - y.startAbs || x.endAbs - y.endAbs })
+
+  if (eat !== null && steps.length) {
+    steps.forEach(function(s) {
+      if (s.endAbs > eat + 1) add(short(s.task) + ' ends at ' + gpAbsLabel(s.endAbs) + ', after the ' + gpFormatTime(eat) + ' eat time.')
     })
-    mealText = details.join('\n\n')
+    var lastEnd = Math.max.apply(null, steps.map(function(s) { return s.endAbs }))
+    if (lastEnd < eat - 15) add('The last step finishes at ' + gpAbsLabel(lastEnd) + ' but the meal is at ' + gpFormatTime(eat) + ', so food would sit. The final steps should finish within 15 minutes of eating.')
   }
 
-  // Safety cap — if total is very large, trim each recipe's instructions proportionally
-  if (mealText.length > 6000) {
-    var entries = isWholeDay
-      ? state.mealPlan.filter(e => e.date === date && e.recipe_id)
-      : state.mealPlan.filter(e => e.date === date && e.meal_slot === slot && e.recipe_id)
-    var budget = Math.floor(5000 / Math.max(entries.length, 1))
-    mealText = entries.map(entry => {
-      var recipe = state.recipes.find(r => String(r.id) === String(entry.recipe_id))
-      var instructions = recipe?.instructions || ''
-      var trimmed = instructions.length > budget ? instructions.slice(0, budget) + '\n...(trimmed)' : instructions
-      return '=== ' + (entry.meal_slot ? entry.meal_slot + ': ' : '') + entry.recipe_name + ' ===\n' +
-        (recipe?.ingredients ? 'Ingredients:\n' + recipe.ingredients + '\n' : '') +
-        (trimmed ? 'Instructions:\n' + trimmed : '')
-    }).join('\n\n')
+  // The cook has one pair of hands.
+  var busy = steps.filter(function(s) { return s.hands_on })
+  for (var i = 1; i < busy.length; i++) {
+    for (var j = 0; j < i; j++) {
+      if (busy[i].startAbs < busy[j].endAbs - 1) {
+        add('Two hands-on steps overlap: ' + short(busy[j].task) + ' (' + gpAbsLabel(busy[j].startAbs) + '–' + gpFormatTime(busy[j].endAbs) + ') and ' + short(busy[i].task) + ' (' + gpAbsLabel(busy[i].startAbs) + '–' + gpFormatTime(busy[i].endAbs) + '). Stagger them, or mark one hands_on:false if it really is unattended.')
+      }
+    }
   }
+
+  // Hands-on work must fall inside the times the user said they are free.
+  var wins = []
+  ;((plan && Array.isArray(plan.available_windows)) ? plan.available_windows : []).forEach(function(w) {
+    if (!w) return
+    var a = gpParseClock(w.start), b = gpParseClock(w.end)
+    if (a === null || b === null) return
+    var A = dayOff(w.day) + a, B = dayOff(w.day) + b
+    if (B <= A) B += 1440
+    wins.push([A, B])
+  })
+  if (wins.length) {
+    busy.forEach(function(s) {
+      var inside = wins.some(function(w) { return s.startAbs >= w[0] - 2 && s.endAbs <= w[1] + 2 })
+      if (!inside) add(short(s.task) + ' is hands-on at ' + gpAbsLabel(s.startAbs) + '–' + gpFormatTime(s.endAbs) + ', outside the times the user is free.')
+    })
+  }
+
+  if (typeof opts.nowAbs === 'number') {
+    steps.forEach(function(s) {
+      if (s.startAbs < opts.nowAbs - 5) add(short(s.task) + ' starts at ' + gpAbsLabel(s.startAbs) + ', which has already passed (it is now ' + gpAbsLabel(opts.nowAbs) + ').')
+    })
+  }
+
+  return { steps: steps, eatMins: eat, problems: problems.slice(0, 12) }
+}
+
+// Validated steps → the [{time, step}] list the plan view renders.
+function gpPlanToTimeline(steps, eatMins, slot) {
+  var recipes = {}
+  steps.forEach(function(s) { if (s.recipe) recipes[s.recipe] = true })
+  var multi = Object.keys(recipes).length > 1
+  var out = steps.map(function(s) {
+    var clock = gpFormatTime(s.startAbs)
+    var time = s.startAbs < 0
+      ? ((((s.startAbs % 1440) + 1440) % 1440) >= 17 * 60 ? 'Night before · ' : 'Day before · ') + clock
+      : clock
+    var text = (multi && s.recipe ? s.recipe + ': ' : '') + s.task
+    if (!s.hands_on) {
+      var crosses = Math.floor(s.startAbs / 1440) !== Math.floor(s.endAbs / 1440)
+      text += ' (hands-off until ' + gpFormatTime(s.endAbs) + (crosses ? ' the next day' : '') + ')'
+    }
+    return { time: time, step: text, hands_on: s.hands_on }
+  })
+  var label = (!slot || slot === 'Day') ? 'Dinner' : slot
+  out.push({ time: gpFormatTime(eatMins), step: label + ' is served — enjoy! 🍽️' })
+  return out
+}
+
+function gpTimelineText(result) {
+  return (result || []).map(function(i) { return i.time + ' — ' + i.step }).join('\n')
+}
+
+// Stored chat (plain text, may start with the assistant, may repeat a role)
+// → an API message list that starts with the user and alternates.
+function gpApiMessages(chat) {
+  var out = []
+  ;(chat || []).forEach(function(m) {
+    var role = m.role === 'user' ? 'user' : 'assistant'
+    var text = String(m.content || '').trim()
+    if (!text) return
+    var last = out[out.length - 1]
+    if (last && last.role === role) last.content += '\n\n' + text
+    else out.push({ role: role, content: text })
+  })
+  if (!out.length || out[0].role !== 'user') out.unshift({ role: 'user', content: 'Help me plan this meal.' })
+  return out
+}
+
+function gpBuildPlannerSystem(gp) {
+  var slot = gp.slot || 'Dinner'
+  var recipes = buildGpRecipeContext(slot, gp.date)
+  var recipeText = recipes.map(function(r) {
+    var rc = r.recipe || {}
+    var pt = rc.prepTime
+    return '=== ' + r.name + (slot === 'Day' && r.entry && r.entry.meal_slot ? ' (' + r.entry.meal_slot + ')' : '') + ' ===\n' +
+      (pt ? 'Listed time: ' + (pt.active_min || 0) + ' min active, ' + (pt.passive_min || 0) + ' min passive\n' : '') +
+      'Ingredients:\n' + (rc.ingredients || '(none listed)') + '\n\n' +
+      'Instructions:\n' + (rc.instructions || '(none listed)')
+  }).join('\n\n')
+
+  var stable =
+    'You are an experienced private chef planning when to do each step of a meal, so everything is ready at the right moment and hot food is hot.\n\n' +
+    'HOW TO PLAN\n' +
+    '- Read every recipe\'s full instructions and use their real times (marinate 2 hours, roast 45 minutes, rest 10 minutes). If a recipe gives no time, use a realistic one.\n' +
+    '- Overlap work the way a good cook does: while something roasts, simmers, rises, chills or rests, do the hands-on work for other dishes. Never schedule two hands-on steps at once.\n' +
+    '- Work backwards from the eat time so hot food finishes just as it is served. Make-ahead items (marinades, doughs, dressings, chilled desserts) can go earlier, including the day before, when that helps.\n' +
+    '- Respect the user\'s schedule exactly. When they are busy, schedule only hands-off steps.\n' +
+    '- Ingredients are on hand; never ask about shopping.\n' +
+    '- Combine tiny actions; split a step where the cook\'s attention changes. Usually 6–20 steps.\n' +
+    '- The final step (plating, carving, serving) ends at the eat time.\n\n' +
+    'CONVERSATION\n' +
+    '- If you know when they can start cooking (or they are flexible), call publish_plan right away. Do not describe the plan in chat first.\n' +
+    '- Otherwise ask ONE short question, such as what time they can start and whether they are busy at any point. Keep chat replies to a sentence or two.\n' +
+    '- If the user names a different eat time in chat, use theirs.\n' +
+    '- When a plan exists and the user asks for a change, call publish_plan again with the whole revised plan.\n' +
+    '- If the eat time is impossible from now, say so in one sentence and publish the best realistic plan with a later eat_time.\n\n' +
+    'RECIPES\n' + (recipeText || '(No recipes found for this meal. Ask the user what they are making.)')
 
   var now = new Date()
-  var currentTime = now.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true })
+  var dateFmt = { weekday: 'long', month: 'long', day: 'numeric' }
+  var mealDate = gp.date ? new Date(gp.date + 'T12:00:00') : now
+  var dayDiff = Math.round(-(gpNowAbs(gp.date, now) - (now.getHours() * 60 + now.getMinutes())) / 1440)
+  var rel = dayDiff === 0 ? ' (today)' : dayDiff === 1 ? ' (tomorrow)' : dayDiff < 0 ? ' (in the past)' : ''
+  var eatTime = gp.targetTime || (slot === 'Lunch' ? '12:30 PM' : '7:00 PM')
+  var current = state.gamePlanResult || gp.result
+  var dynamic =
+    'TODAY: ' + now.toLocaleDateString('en-US', dateFmt) + '. TIME NOW: ' + gpFormatTime(now.getHours() * 60 + now.getMinutes()) + '.\n' +
+    'MEAL: ' + (slot === 'Day' ? 'the whole day\'s cooking' : slot) + ' on ' + mealDate.toLocaleDateString('en-US', dateFmt) + rel + ', served at ' + eatTime + '.\n' +
+    (dayDiff <= 0 ? 'Nothing can be scheduled before the current time.\n' : '') +
+    (current && current.length
+      ? '\nCURRENT PLAN ON SCREEN (may include the user\'s own edits — keep those unless they ask otherwise):\n' + gpTimelineText(current) + '\n'
+      : '')
 
-  var mealDate = date ? new Date(date + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }) : 'today'
-  var isToday = date === new Date().toISOString().slice(0, 10)
+  return [
+    { type: 'text', text: stable, cache_control: { type: 'ephemeral' } },
+    { type: 'text', text: dynamic }
+  ]
+}
 
-  console.log('mealText length:', mealText.length, 'mealPlan entries:', state.mealPlan.length)
-  if (!mealText) {
-    console.warn('generateGamePlan: no meal text found for', date, slot)
-    return [{ time: targetTime || '7:00 PM', step: 'No recipes found for this slot — add recipes to your meal plan first.' }]
-  }
-  var recipeNames = (mealText.match(/=== (.+?) ===/g) || []).map(m => m.replace(/===/g, '').trim())
-  console.log('recipeNames:', recipeNames)
-  var slotLabel = isWholeDay ? 'the whole day' : slot
-  // Extract the planning conversation so Claude can honor the agreed framework
-  var chatKey2 = (date || new Date().toISOString().slice(0,10)) + '-' + (slot || 'Dinner')
-  var planningChat = (state.gamePlanChats[chatKey2] || [])
-    .filter(m => m.role === 'assistant')
-    .map(m => m.content)
-    .join('\n---\n')
-    .slice(0, 2000) // last ~2000 chars of assistant responses = the agreed plan
-
-  // Check if we have an edited plan baseline in the notes
-  var hasEditedBaseline = notes.includes('CURRENT EDITED PLAN')
-
-  var prompt = 'You are a professional chef generating a cooking timeline.\n\n' +
-    'EAT TIME: ' + targetTime + ' — THIS IS FIXED. Work backwards from this. Last step must finish at ' + targetTime + '.\n' +
-    'CURRENT TIME: ' + currentTime + '\n' +
-    'MEAL DATE: ' + mealDate + '\n' +
-    'RECIPES: ' + recipeNames.join(', ') + '\n\n' +
-    (hasEditedBaseline
-      ? notes + '\n\nFULL RECIPE DETAILS (reference only — do not add steps not in baseline):\n' + mealText
-      : 'USER CONSTRAINTS:\n' + (notes || 'None') + '\n\nFULL RECIPE DETAILS:\n' + mealText
-    ) + '\n\n' +
-    (hasEditedBaseline
-      ? 'YOUR JOB: Return the CURRENT EDITED PLAN above with only the specific changes from User constraints applied. Keep all other steps exactly as written. Do NOT add, remove, or reorder unless explicitly asked.'
-      : 'YOUR JOB: Identify cooking windows from the user constraints. Common windows: night_before (evening before dinner day), morning_prep (morning of dinner day), afternoon_prep, cooking (final window ending at dinner). Assign each step to the most logical window — things that improve with time (marinades, braises, doughs) go in night_before or morning_prep; fresh/hot things go in cooking. If only one window, omit the window field. Use these exact label names: night_before, morning_prep, afternoon_prep, cooking. Return steps in chronological order within each window.'
-    ) + '\n\n' +
-    'CRITICAL RULES:\n' +
-    '- EAT TIME is ' + targetTime + ' — never change this\n' +
-    '- NEVER refuse or flag time conflicts — just generate the plan\n' +
-    '- The plan may be for tomorrow — do not compare to current time\n' +
-    '- Return ONLY a JSON array. When multiple time windows exist (prep, cooking etc), add a "window" field matching the window name.\n' +
-    'Single window example: [{"step": "Chop onions", "active_min": 5, "passive_min": 0}]\n' +
-    'Multi-window example: [{"step": "Make vinaigrette", "active_min": 10, "passive_min": 0, "window": "morning_prep"}, {"step": "Roast chicken", "active_min": 5, "passive_min": 45, "window": "cooking"}]\n' +
-    '- DO NOT include scheduled_time — the app calculates times\n' +
-    '- DO NOT use fields named: task, details, instructions, description, step_name, duration_minutes\n' +
-    '- Return steps in CHRONOLOGICAL ORDER — first step first, last step last\n' +
-    '- No markdown, no backticks, just the raw JSON array'
-  let gpResp, gpAttempts = 0
-  while (gpAttempts < 3) {
-    try {
-      gpResp = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: 'claude-sonnet-4-5',
-          max_tokens: 4000,
-          messages: [{ role: 'user', content: prompt }]
-        })
+async function gpCallPlanner(system, messages, toolChoice) {
+  var resp
+  for (var attempt = 0; attempt < 3; attempt++) {
+    resp = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: GP_MODEL,
+        max_tokens: 8000,
+        system: system,
+        messages: messages,
+        tools: [GP_PUBLISH_TOOL],
+        tool_choice: toolChoice
       })
-      if (gpResp.ok) break
-      if (gpResp.status === 429 || gpResp.status === 529) {
-        await new Promise(r => setTimeout(r, 2000 * (gpAttempts + 1)))
-        gpAttempts++
-        continue
-      }
-      break
-    } catch(e) {
-      console.error('Game plan fetch error:', e)
-      return null
-    }
-  }
-  if (!gpResp || !gpResp.ok) {
-    console.error('Game plan API failed:', gpResp?.status)
-    return null
-  }
-  var gpData
-  try { gpData = await gpResp.json() } catch(e) { return null }
-  var gpText = (gpData.content?.[0]?.text || '').trim()
-  console.log('Game plan raw response:', gpText.slice(0, 600))
-  var gpClean = gpText.replace(/^```json\n?|^```\n?|```$/gm, '').trim()
-  var gpMatch = gpClean.match(/\[[\s\S]*\]/)
-  if (!gpMatch) {
-    console.error('No JSON array found:', gpClean.slice(0, 200))
-    return null
-  }
-  var gpSteps
-  try { gpSteps = JSON.parse(gpMatch[0]) } catch(e) {
-    console.error('JSON parse error:', e)
-    return null
-  }
-  console.log('Calling gpBuildTimeline with targetTime:', targetTime)
-  // Build windows from constraints for passing to gpBuildTimeline
-  var _gpConstraints = gpParseConstraints(notes || '', gpParseTime(targetTime))
-  var _gpWindows = _gpConstraints.windows || null
-  return gpBuildTimeline(gpSteps, gpNormalizeTime(targetTime) || targetTime, isWholeDay, slot, notes, _gpWindows)
-}
-
-function gpNormalizeTime2(t) {
-  if (!t) return 0
-  t = String(t).trim()
-  t = t.replace(/(\d)(\s*)(p)\b/i,'$1$2pm').replace(/(\d)(\s*)(a)\b/i,'$1$2am')
-  if (!/am|pm/i.test(t)) t += ' PM'
-  return gpParseTime(t)
-}
-
-// Extract all cooking windows from natural language notes
-// Returns array of {label, startMins, endMins} sorted chronologically
-// Always adds a final "cooking" window ending at dinnerMins
-function gpParseConstraints(notes, dinnerMins) {
-  if (!dinnerMins) dinnerMins = 23 * 60
-  var constraints = { startMins: null, gapStartMins: null, gapEndMins: null, windows: null }
-  if (!notes) return constraints
-
-  var cleanNotes = notes.replace(/CURRENT TIME[^\n]*/gi, '').replace(/TARGET MEAL TIME[^\n]*/gi, '')
-  var lower = cleanNotes.toLowerCase()
-  var nowMins = (function() { var n = new Date(); return n.getHours() * 60 + n.getMinutes() })()
-
-  // TIME REGEX: matches 8am, 8:00am, 8a, 5:30p, 5:30pm, 17:30
-  var tRe = /\d{1,2}(?::\d{2})?\s*(?:am|pm|a|p)\b/gi
-
-  // ── EXTRACT ALL "X to Y" / "X - Y" / "between X and Y" WINDOWS ──
-  var rawWindows = []
-
-  // Pattern: "from 8 to 9", "8am-9am", "between 8 and 9", "8am to 9am"
-  var rangeRe = /(\d{1,2}(?::\d{2})?\s*(?:am|pm|a|p))\s*(?:to|-|\u2013|until|till)\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm|a|p)?)|(\d{1,2}(?::\d{2})?)\s*(?:to|-|\u2013|until|till)\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm|a|p))/gi
-  var m
-  while ((m = rangeRe.exec(lower)) !== null) {
-    var t1 = (m[1] || m[3] || '').trim(), t2 = (m[2] || m[4] || '').trim()
-    if (!t1 || !t2) continue
-    var s = gpNormalizeTime2(t1), e = gpNormalizeTime2(t2)
-    if (s > 0 && e > s && e <= dinnerMins) rawWindows.push({ startMins: s, endMins: e })
-  }
-
-  // Pattern: "between X and Y"
-  var betweenRe = /between\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm|a|p)?)\s*(?:and|to|-|–)\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm|a|p)?)/gi
-  while ((m = betweenRe.exec(lower)) !== null) {
-    var s = gpNormalizeTime2(m[1]), e = gpNormalizeTime2(m[2])
-    if (s > 0 && e > s && e <= dinnerMins) {
-      // Only add if not already captured
-      if (!rawWindows.find(function(w) { return Math.abs(w.startMins-s)<5 && Math.abs(w.endMins-e)<5 }))
-        rawWindows.push({ startMins: s, endMins: e })
-    }
-  }
-
-  // Deduplicate and sort
-  rawWindows.sort(function(a, b) { return a.startMins - b.startMins })
-
-  // Also look for "start cooking at X" / "back at X" / "resume at X"
-  var cookStartRe = /(?:start(?:\s+(?:cooking|the))?|back|resume|return|then\s+(?:back|cook)|final\s+cooking|cooking\s+push)(?:\s+(?:cooking|prep|push|again|the|final))*(?:\s+(?:at|from))?\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm|a|p)?)/i
-  var cookStartMatch = lower.match(cookStartRe)
-  var cookStartMins = cookStartMatch ? gpNormalizeTime2(cookStartMatch[1]) : 0
-
-  // "start now" / "starting now"
-  if (/(?:start|starting|begin|prep)\s+now|can start now/i.test(lower)) {
-    constraints.startMins = nowMins
-  }
-
-  // Build windows array
-  var windows = []
-
-  if (rawWindows.length > 0) {
-    // Prepend night_before if mentioned
-    if (/night before|evening before|the night before|tonight|prep.*tonight|this evening/i.test(lower)) {
-      windows.push({ label: 'night_before', startMins: -60, endMins: 0 })
-    }
-    // Use extracted time ranges as named prep windows
-    rawWindows.forEach(function(w, i) {
-      var lbl = windows.length === 0
-        ? (rawWindows.length > 1 ? 'morning_prep' : 'prep')
-        : i === 0 ? 'morning_prep' : i === 1 ? 'afternoon_prep' : 'prep_' + (i+1)
-      windows.push({ label: lbl, startMins: w.startMins, endMins: w.endMins })
     })
-
-    // Set startMins to first window start
-    constraints.startMins = rawWindows[0].startMins
-
-    // Check if any window ends AT dinner time — that's the cooking window already
-    var lastRaw = rawWindows[rawWindows.length - 1]
-    var lastIsCooking = Math.abs(lastRaw.endMins - dinnerMins) < 10
-
-    if (lastIsCooking) {
-      // Last window IS the cooking window — relabel it
-      windows[windows.length - 1].label = 'cooking'
-      // Cook start is the start of that window
-      cookStartMins = lastRaw.startMins
-    } else {
-      // Add cooking window: starts at cookStartMins or last window end, ends at dinner
-      var cookStart = cookStartMins > 0 ? cookStartMins : lastRaw.endMins
-      if (cookStart < dinnerMins) {
-        windows.push({ label: 'cooking', startMins: cookStart, endMins: dinnerMins })
-      }
-    }
-
-    constraints.windows = windows
-    // Also set legacy gap fields for backward compat (use first gap)
-    constraints.gapStartMins = rawWindows[0].endMins
-    constraints.gapEndMins = cookStart
-  } else if (cookStartMins > 0 || /night before|evening before|the night before|tonight|prep.*tonight|this evening/i.test(lower) || /morning|next morning|tomorrow morning/i.test(lower)) {
-    // Multi-day or labelled windows without explicit time ranges
-    var namedWindows = []
-    if (/night before|evening before|the night before|tonight|prep.*tonight|this evening/i.test(lower)) {
-      namedWindows.push({ label: 'night_before', startMins: -60, endMins: 0 })
-    }
-    if (/morning|next morning|tomorrow morning/i.test(lower)) {
-      namedWindows.push({ label: 'morning_prep', startMins: 1, endMins: 2 })
-    }
-    if (cookStartMins > 0) {
-      namedWindows.push({ label: 'cooking', startMins: cookStartMins, endMins: dinnerMins })
-      constraints.startMins = cookStartMins
-    } else if (namedWindows.length > 0) {
-      constraints.startMins = namedWindows[0].startMins
-    }
-    if (namedWindows.length > 0) constraints.windows = namedWindows
-  } else {
-    // No windows detected — try simple start time
-    var startMatch = lower.match(/(?:start(?:ing)?(?:\s+(?:at|prep|cooking))?|begin(?:ning)?|can\s+(?:start|cook)|free|available)(?:\s+(?:at|from|after|around|cooking|prep))?\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm|a|p)?)/i)
-    if (startMatch) {
-      constraints.startMins = gpNormalizeTime2(startMatch[1])
-    }
+    if (resp.ok) break
+    if (resp.status !== 429 && resp.status !== 529) break
+    await new Promise(function(r) { setTimeout(r, 2000 * (attempt + 1)) })
   }
-
-  // Validate
-  if (constraints.startMins !== null && constraints.startMins >= dinnerMins) constraints.startMins = null
-
-  console.log('gpParseConstraints:', JSON.stringify({ startMins: constraints.startMins, windows: constraints.windows }))
-  return constraints
+  if (!resp.ok) throw new Error('planner API ' + resp.status)
+  var data = await resp.json()
+  if (data.stop_reason === 'max_tokens') throw new Error('the plan was too long to finish')
+  return data
 }
 
-
-function gpNormalizeStep(s) {
-  // Handle multiple possible JSON schemas from the model
-  var step = s.step || s.task || s.instructions || s.description || s.text || s.action || ''
-  if (!step && s.step_name && s.instructions) step = s.step_name + ': ' + s.instructions
-  if (!step && s.task && s.details) step = s.task + ' — ' + s.details
-  if (!step && s.step_name) step = s.step_name
-  if (!step && s.task) step = s.task
-  var time = s.scheduled_time || s.time || s.start_time || s.start || ''
-  var active = s.active_min || s.duration_minutes || s.duration || s.active || 0
-  var passive = s.passive_min || s.passive || 0
-  var window_label = s.window || s.window_label || s.phase || s.period || ''
-  return { step: step, time: time, active_min: parseInt(active)||0, passive_min: parseInt(passive)||0, window: window_label }
+function gpBlocksText(data) {
+  return ((data && data.content) || []).filter(function(b) { return b.type === 'text' }).map(function(b) { return b.text }).join('\n').trim()
+}
+function gpFindToolUse(data) {
+  return ((data && data.content) || []).find(function(b) { return b.type === 'tool_use' && b.name === 'publish_plan' }) || null
 }
 
-function gpParseWindows(windowsJson, targetTime) {
+// One planner turn. Returns { plan, check, text } when the model published a
+// plan; otherwise adds its chat reply to `chat` and returns null.
+async function gpRunPlanner(gp, chat, forcePublish) {
+  var system = gpBuildPlannerSystem(gp)
+  var messages = gpApiMessages(chat)
+  var data = await gpCallPlanner(system, messages, forcePublish ? { type: 'tool', name: 'publish_plan' } : { type: 'auto' })
+  var text = gpBlocksText(data)
+  var toolUse = gpFindToolUse(data)
+  if (!toolUse) {
+    chat.push({ role: 'assistant', content: text || 'Sorry, I lost my train of thought. Could you say that again?' })
+    return null
+  }
+  var nowAbs = gpNowAbs(gp.date)
+  var check = gpValidatePlan(toolUse.input, { nowAbs: nowAbs })
+  if (check.problems.length) {
+    // One correction round: hand the problems back to the model.
+    try {
+      var data2 = await gpCallPlanner(system, messages.concat([
+        { role: 'assistant', content: data.content },
+        { role: 'user', content: [{
+          type: 'tool_result', tool_use_id: toolUse.id, is_error: true,
+          content: 'The app checked this plan and found problems. Fix them and call publish_plan again with the full corrected plan:\n- ' + check.problems.join('\n- ')
+        }] }
+      ]), { type: 'tool', name: 'publish_plan' })
+      var tu2 = gpFindToolUse(data2)
+      if (tu2) {
+        var check2 = gpValidatePlan(tu2.input, { nowAbs: nowAbs })
+        if (check2.problems.length <= check.problems.length) { toolUse = tu2; check = check2; text = gpBlocksText(data2) || text }
+      }
+    } catch (e) { console.warn('Game plan correction round failed:', e) }
+  }
+  return { plan: toolUse.input, check: check, text: text }
+}
+
+function gpApplyPlan(res, chat) {
+  var gp = state.gamePlanModal
+  var eatMins = res.check.eatMins !== null ? res.check.eatMins : (gpParseClock(gp && gp.targetTime) || 19 * 60)
+  var eatStr = gpFormatTime(eatMins)
+  var timeline = gpPlanToTimeline(res.check.steps, eatMins, gp && gp.slot)
+  if (res.check.problems.length) {
+    timeline.unshift({ time: 'Heads up', step: 'Some timing may not work: ' + res.check.problems.slice(0, 3).join(' ') + ' Tap Tweak to fix it.' })
+  }
+  var summary = String(res.plan.summary || res.text || '').trim()
+  chat.push({ role: 'assistant', content: (summary ? summary + '\n\n' : '') + 'Plan (eat at ' + eatStr + '):\n' + gpTimelineText(timeline) })
+  if (!gp) return
+  if (gp.slot === 'Dinner' || gp.slot === 'Day') localStorage.setItem('mep_dinner_time', eatStr)
+  state.gamePlanResult = timeline
+  state.gamePlanModal = { ...gp, targetTime: eatStr, result: timeline, view: 'result', generating: false }
+  state.gamePlanView = 'result'
+  state.gamePlanTab = 'plan'
+  state.gamePlanCheckedSteps = new Set()
+  state.gamePlanEditing = false
+  gpSaveCurrent()
+}
+
+// The "Eat at" field is the source of truth for the eat time.
+function gpSyncEatTimeField() {
+  var v = document.getElementById('gp-eat-time')?.value?.trim()
+  var mins = gpParseClock(v)
+  if (mins !== null && state.gamePlanModal) state.gamePlanModal = { ...state.gamePlanModal, targetTime: gpFormatTime(mins) }
+}
+
+function gpScrollChat() {
+  setTimeout(function() {
+    var el = document.getElementById('gp-chat-messages')
+    if (el) el.scrollTop = el.scrollHeight
+  }, 50)
+}
+
+async function gpTurn(forcePublish) {
+  var gp = state.gamePlanModal
+  if (!gp) return
+  var key = gpChatKey()
+  var chat = state.gamePlanChats[key] || (state.gamePlanChats[key] = [])
+  state.gamePlanChatLoading = true
+  if (forcePublish) state.gamePlanModal = { ...gp, generating: true }
+  render(); gpScrollChat()
   try {
-    var windows = typeof windowsJson === 'string' ? JSON.parse(windowsJson) : windowsJson
-    if (!Array.isArray(windows)) return null
-    return windows.map(function(w) {
-      var s = gpParseTime(w.start || w.startTime || '')
-      var e = gpParseTime(w.end || w.endTime || w.finish || '')
-      return { label: (w.label || w.name || w.window || 'cooking').toLowerCase().replace(/\s+/g,'_'), startMins: s, endMins: e }
-    }).filter(function(w) { return w.startMins > 0 && w.endMins > w.startMins })
-      .sort(function(a, b) { return a.startMins - b.startMins })
-  } catch(e) { return null }
-}
-
-function gpBuildTimeline(steps, targetTime, isWholeDay, slot, notes, windows) {
-  steps = steps.map(gpNormalizeStep)
-
-  // Safety: reverse if model returned backwards
-  if (steps.length > 1) {
-    var firstStep = (steps[0].step || '').toLowerCase()
-    var lastStep = (steps[steps.length-1].step || '').toLowerCase()
-    var firstIsLast = /plate|serve|enjoy|garnish|rest the|finish the sauce|final/.test(firstStep)
-    var lastIsFirst = /preheat|set up|gather|measure|night before|day before/.test(lastStep)
-    if (firstIsLast || lastIsFirst) steps = steps.slice().reverse()
-  }
-
-  var dinnerMins = gpParseTime(targetTime)
-  var result = []
-
-  // WINDOW-BASED scheduling (multi-window days)
-  console.log('gpBuildTimeline: windows=', JSON.stringify(windows), 'step windows=', steps.map(function(s){return s.window}))
-  if (windows && windows.length > 0) {
-    // Group steps by window label
-    var assigned = {}
-    var unassigned = []
-    windows.forEach(function(w) { assigned[w.label] = [] })
-
-    steps.forEach(function(s) {
-      var lbl = (s.window || '').toLowerCase().replace(/\s+/g,'_')
-      if (lbl && assigned[lbl]) {
-        assigned[lbl].push(s)
-      } else {
-        // Try partial match
-        var matched = Object.keys(assigned).find(function(k) { return lbl.includes(k) || k.includes(lbl) })
-        if (matched) assigned[matched].push(s)
-        else unassigned.push(s)
-      }
-    })
-
-    // Unassigned steps go in the last window (cooking)
-    var lastLabel = windows[windows.length - 1].label
-    unassigned.forEach(function(s) { assigned[lastLabel].push(s) })
-
-    // Place steps in each window
-    // LAST window (cooking): place BACKWARDS from eat time
-    // EARLIER windows: forwards from window start (or labelled if no real time)
-    windows.forEach(function(w, wi) {
-      var wSteps = assigned[w.label] || []
-      if (wSteps.length === 0) return
-      var isLastWindow = wi === windows.length - 1
-      var isLabelOnly = w.startMins <= 0 || (w.startMins === 1 && w.endMins === 2)
-
-      if (isLastWindow && !isLabelOnly) {
-        // Place backwards from eat time
-        var cursor = w.endMins
-        var reversed = wSteps.slice().reverse()
-        var placed = []
-        reversed.forEach(function(s) {
-          var dur = Math.max((s.active_min||0) + (s.passive_min||0), 5)
-          cursor -= dur
-          if (cursor < w.startMins) cursor = w.startMins
-          placed.unshift({ time: gpFormatTime(cursor), step: s.step })
-        })
-        placed.forEach(function(p) { result.push(p) })
-      } else if (isLabelOnly) {
-        // Label-only window (night_before, morning) — use section header as time
-        var sectionLabel = w.label === 'night_before' ? 'Night Before' :
-                           w.label === 'morning_prep' ? 'Morning' :
-                           w.label.replace(/_/g, ' ')
-        wSteps.forEach(function(s, si) {
-          result.push({ time: si === 0 ? sectionLabel : '↓', step: s.step })
-        })
-      } else {
-        // Earlier windows with real times: place forwards
-        var cursor2 = w.startMins
-        wSteps.forEach(function(s) {
-          var dur = Math.max((s.active_min||0) + (s.passive_min||0), 5)
-          result.push({ time: gpFormatTime(cursor2), step: s.step })
-          cursor2 += dur
-        })
-      }
-    })
-
-    result.sort(function(a, b) { return gpParseTime(a.time) - gpParseTime(b.time) })
-    result.push({ time: targetTime, step: (isWholeDay ? 'Dinner' : slot) + ' is served — enjoy! 🍽️' })
-    return result
-  }
-
-  // FALLBACK: simple forward/backward placement
-  var constraints = gpParseConstraints(notes || '', dinnerMins)
-  // If constraints has windows, use them
-  if (constraints.windows && constraints.windows.length > 0) {
-    windows = constraints.windows
-    // Re-enter window-based path
-    return gpBuildTimeline(steps, targetTime, isWholeDay, slot, notes, windows)
-  }
-  var nowMins = (function() { var n = new Date(); return n.getHours() * 60 + n.getMinutes() })()
-  var startMins = constraints.startMins !== null ? constraints.startMins : nowMins
-  var mealDateStr = state.gamePlanModal ? state.gamePlanModal.date : null
-  var todayStr = new Date().toISOString().slice(0,10)
-  if ((!mealDateStr || mealDateStr === todayStr) && startMins < nowMins) startMins = nowMins
-
-  var gapStartMins = constraints.gapStartMins || null
-  var gapEndMins = constraints.gapEndMins || null
-
-  // Split into prep steps (before gap) and cooking steps (after gap, anchored to dinner)
-  var prepSteps = [], cookSteps = []
-  steps.forEach(function(s) {
-    var lbl = (s.window||'').toLowerCase()
-    if (gapStartMins && (lbl.includes('prep') || lbl.includes('before') || lbl.includes('morning') || lbl.includes('afternoon') || lbl.includes('night'))) {
-      prepSteps.push(s)
-    } else {
-      cookSteps.push(s)
+    var res = await gpRunPlanner(gp, chat, forcePublish)
+    if (res) {
+      if (state.gamePlanModal && gpChatKey() === key) gpApplyPlan(res, chat)
+      else chat.push({ role: 'assistant', content: 'Plan (eat at ' + gpFormatTime(res.check.eatMins || 0) + '):\n' + gpTimelineText(gpPlanToTimeline(res.check.steps, res.check.eatMins || 0, gp.slot)) })
     }
-  })
-  // If model didn't use window labels, treat everything as cooking
-  if (prepSteps.length === 0) { cookSteps = steps }
-
-  // Place prep steps forward from startMins
-  var cursor = startMins
-  prepSteps.forEach(function(s) {
-    var dur = Math.max((s.active_min||0)+(s.passive_min||0), 5)
-    result.push({ time: gpFormatTime(cursor), step: s.step })
-    cursor += dur
-  })
-
-  // Place cooking steps BACKWARDS from dinnerMins
-  var cookEnd = dinnerMins
-  var cookStart = gapEndMins || startMins
-  var revCook = cookSteps.slice().reverse()
-  var cookPlaced = []
-  var cc = cookEnd
-  revCook.forEach(function(s) {
-    var dur = Math.max((s.active_min||0)+(s.passive_min||0), 5)
-    cc -= dur
-    if (cc < cookStart) cc = cookStart
-    cookPlaced.unshift({ time: gpFormatTime(cc), step: s.step })
-  })
-  cookPlaced.forEach(function(p) { result.push(p) })
-
-  result.push({ time: targetTime, step: (isWholeDay ? 'Dinner' : slot) + ' is served — enjoy! 🍽️' })
-  return result
+  } catch (e) {
+    console.error('Game plan error:', e)
+    chat.push({ role: 'assistant', content: 'Something went wrong (' + e.message + '). Try again in a moment.' })
+  }
+  state.gamePlanChatLoading = false
+  if (state.gamePlanModal) state.gamePlanModal = { ...state.gamePlanModal, generating: false }
+  saveGamePlanToDb()
+  render(); gpScrollChat()
+  if (!state.gamePlanModal?.result || state.gamePlanModal?.view !== 'result') document.getElementById('gp-chat-input')?.focus()
 }
 
 function renderTagOrganizerModal() {
@@ -4346,7 +4286,7 @@ async function initGamePlanChat() {
     var prepHint = totalActiveMin > 0 ? ' (~' + totalActiveMin + ' min of active cooking)' : ''
     opening = 'I see you have ' + names + ' for ' + (slot||'dinner').toLowerCase() + prepHint + '.' +
       ' I have eat time set to ' + targetTime + ' — change the field above if that\'s wrong.' +
-      ' What time can you start cooking, and any gaps or constraints I should know about?'
+      ' When can you start cooking, and are you busy at any point? (Or just tap Generate and I\'ll work it out.)'
   }
 
   state.gamePlanChats[chatKey] = [{ role: 'assistant', content: opening }]
@@ -5151,82 +5091,17 @@ function renderLogModal() {
 }
 
 // ── EVENTS ────────────────────────────────────────────────────────────────────
-var _gpGenerating = false
 var _gpAC = null  // AbortController for game plan listeners
 var _gpGen = 0  // increments each render, listeners check they're current
+// "📋 Generate the plan now" — ask the planner to publish with what it has.
 async function gpGenerateHandler() {
-    if (_gpGenerating) { console.warn('gpGenerateHandler: already running, ignoring duplicate call'); return }
-    if (!state.gamePlanModal) return
-    _gpGenerating = true
-    var { slot, date, recipeId } = state.gamePlanModal
-    // Don't regenerate if we already have a result — user must explicitly use ↺ Redo
-    // Allow regeneration when in chat/tweak view (user is refining the plan)
-    var isInChatView = state.gamePlanModal.view === 'chat' || state.gamePlanModal.view === 'planning-chat'
-    if (state.gamePlanModal.result && !isInChatView && !state.gamePlanModal.generating) {
-      _gpGenerating = false
-      return
-    }
-    // Time: from input if it exists, otherwise from state
-    var timeInput = document.getElementById('gp-eat-time')?.value?.trim() || document.getElementById('gp-dinner-time')?.value?.trim()
-    var timeVal = gpNormalizeTime(timeInput) || state.gamePlanModal.targetTime || (slot === 'Lunch' ? '12:30 PM' : localStorage.getItem('mep_dinner_time') || '7:00 PM')
-    // Notes: from input if exists, otherwise summarize chat conversation
-    var notesInput = document.getElementById('gp-notes')?.value?.trim()
-    var gpGenChatKey = date + '-' + slot
-    var chatHistory = state.gamePlanChats[gpGenChatKey] || []
-    // Only last 6 USER messages — skip assistant messages to keep prompt focused
-    var recentUserMsgs = chatHistory.filter(function(m) { return m.role === 'user' }).slice(-6)
-    var chatNotes = recentUserMsgs.map(function(m) { return 'User constraint: ' + m.content }).join('\n')
-    var baseNotes = notesInput || chatNotes || state.gamePlanModal.notes || ''
-
-    // If regenerating from tweak chat AND we have an edited plan, inject it as the baseline
-    var currentResult = state.gamePlanModal.result || state.gamePlanResult
-    console.log('Generate: currentResult steps=', currentResult?.length, 'view=', state.gamePlanModal.view)
-    var isInChatView = state.gamePlanModal.view === 'chat' || state.gamePlanModal.view === 'planning-chat'
-    var editedPlanContext = ''
-    if (currentResult && currentResult.length) {  // always inject if we have a result
-      var editedTimeline = currentResult.map(function(i) { return i.time + ' — ' + i.step }).join('\n')
-      editedPlanContext = 'CURRENT EDITED PLAN — THIS IS THE USER\'S WORKING VERSION. You MUST use this as the baseline. Return these exact steps with these exact times UNLESS the conversation below explicitly asks to change a specific step. Do not rewrite, reorder, or replace steps that were not mentioned in the conversation.\n\n' + editedTimeline + '\n\nONLY modify steps that the conversation below explicitly discusses. Leave all other steps exactly as shown above.\n\n'
-    }
-
-    var notes = editedPlanContext + 'TARGET MEAL TIME: ' + timeVal + '. CURRENT TIME: ' + new Date().toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit',hour12:true}) + '.\n' + baseNotes
-    if (slot === 'Dinner' || slot === 'Day') localStorage.setItem('mep_dinner_time', timeVal)
-    state.gamePlanModal = { ...state.gamePlanModal, targetTime: timeVal, notes, generating: true }
-    state._lastGamePlan = { slot, date, targetTime: timeVal }
-    var regenKey = date + '-' + slot
-    // Don't delete savedGamePlans here - we want to preserve edits until new result arrives
-    if (state.gamePlanModal) state.gamePlanModal = { ...state.gamePlanModal, result: null, generating: true }
-    state.gamePlanLoading = true
-    state.gamePlanResult = null
-    render()
-    let result = null
-    try {
-      result = await generateGamePlan(slot, timeVal, date, recipeId, notes)
-    } catch(e) {
-      console.error('generateGamePlan error:', e)
-    } finally {
-      state.gamePlanLoading = false
-      _gpGenerating = false
-      if (state.gamePlanModal) state.gamePlanModal = { ...state.gamePlanModal, generating: false }
-    }
-    var finalResult = result || [{ time: '?', step: 'Could not generate timeline — check your connection and try again.' }]
-    state.gamePlanResult = finalResult
-    // Also store result IN the modal so inline renderers can see it
-    if (state.gamePlanModal) state.gamePlanModal = { ...state.gamePlanModal, result: finalResult, view: 'result', generating: false }
-    var slotLabel = slot === 'Day' ? 'whole day' : slot
-    var timelineText = finalResult.map(item => item.time + ' — ' + item.step).join('\n')
-    // Preserve existing chat history, just add the result as an assistant message
-    var regenChatKey2 = (date || 'today') + '-' + (slot || 'Dinner')
-    if (!state.gamePlanChats[regenChatKey2]) state.gamePlanChats[regenChatKey2] = []
-    state.gamePlanChats[regenChatKey2].push({ role: 'assistant', content: 'Here\'s your ' + slotLabel + ' plan (eat at ' + timeVal + '):\n\n' + timelineText + '\n\nSwitching to the plan view now — use ✦ Tweak to come back and adjust anything.' })
-    state.gamePlanView = 'result'
-    gpSaveCurrent()
-    render()
-    // Scroll to the game plan
-    setTimeout(() => {
-      var el = document.getElementById('gp-start-cooking') || document.getElementById('gp-tweak')
-      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-    }, 50)
-  }
+  if (!state.gamePlanModal || state.gamePlanChatLoading) return
+  gpSyncEatTimeField()
+  var key = gpChatKey()
+  if (!state.gamePlanChats[key]) state.gamePlanChats[key] = []
+  state.gamePlanChats[key].push({ role: 'user', content: 'Build the plan now.' })
+  await gpTurn(true)
+}
 
 // ── START ─────────────────────────────────────────────────────────────────────
 init()
@@ -5558,128 +5433,15 @@ document.addEventListener('visibilitychange', async () => {
     }
   }
 })
+// Planning / tweak chat: every message goes to the same planner conversation.
+// The model decides when it has enough to publish a plan.
 async function sendGpChatMessage(text) {
-  if (!text.trim() || state.gamePlanChatLoading) return
-  var chatKey = gpChatKey()
-  if (!state.gamePlanChats[chatKey]) state.gamePlanChats[chatKey] = []
-
-  // Detect generate intent
-  var generatePhrases = ['generate it', 'generate the plan', 'looks good', 'go ahead', 'build it', 'make it', 'yes generate', 'do it', 'generate now', 'create the plan', 'build the plan']
-  var isGenerateIntent = generatePhrases.some(p => text.toLowerCase().includes(p))
-
-  state.gamePlanChats[chatKey].push({ role: 'user', content: text })
-
-  // Capture meal time if user is answering "what time"
-  // Try to capture time from message — handles "8pm", "8:30pm", "8:30 PM", "8" (assume PM for dinner)
-  // Only capture eat time if user is explicitly setting it with "eat/serve/dinner at X"
-  // Never grab start times, gap times, or incidental time mentions
-  var eatTimeMatch = text.match(/(?:eat|serve|dinner|lunch|meal|want to eat|eating)\s+at\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm))/i)
-  if (!eatTimeMatch) {
-    // Also accept bare time as first message (when no targetTime set yet)
-    if (!state.gamePlanModal?.targetTime || state.gamePlanModal.targetTime === localStorage.getItem('mep_dinner_time')) {
-      var bareMatch2 = text.match(/^\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm))\s*[.!]?\s*$/i)
-      if (bareMatch2) eatTimeMatch = [null, bareMatch2[1]]
-    }
-  }
-  if (eatTimeMatch && state.gamePlanModal && !state.gamePlanModal.result) {
-    var captured = (eatTimeMatch[1]||'').trim()
-    var norm = captured
-    if (/^\d{1,2}$/.test(norm)) {
-      var h = parseInt(norm); norm = h + ':00 PM'
-    } else {
-      norm = norm.replace(/(\d+):(\d+)\s*(am|pm)/i, (_, h, m, ap) => h + ':' + m + ' ' + ap.toUpperCase())
-                 .replace(/(\d+)\s*(am|pm)/i, (_, h, ap) => h + ':00 ' + ap.toUpperCase())
-      if (!/AM|PM/.test(norm)) norm = norm.trim() + ' PM'
-    }
-    state.gamePlanModal = { ...state.gamePlanModal, targetTime: gpNormalizeTime(norm) }
-    localStorage.setItem('mep_dinner_time', norm)
-  }
-
-  state.gamePlanChatLoading = true
-  render()
-  setTimeout(() => {
-    var el = document.getElementById('gp-chat-messages')
-    if (el) el.scrollTop = el.scrollHeight
-  }, 50)
-
-  if (isGenerateIntent && !state.gamePlanModal?.result) {
-    // User wants to generate — extract time from conversation if mentioned
-    // Use the stored target time — don't try to parse it from the message
-    // `slot` is destructured further down, so reading it here got `undefined`
-    // and every Lunch plan silently fell back to the dinner time.
-    var targetTime = state.gamePlanModal?.targetTime || (state.gamePlanModal?.slot === 'Lunch' ? '12:30 PM' : localStorage.getItem('mep_dinner_time') || '7:00 PM')
-    // Summarize conversation as notes
-    var convoHistory = state.gamePlanChats[chatKey].map(m => (m.role === 'user' ? 'User: ' : 'Assistant: ') + m.content).join('\n')
-    var convoNotes = 'TARGET MEAL TIME: ' + targetTime + '. CURRENT TIME: ' + new Date().toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit',hour12:true}) + '.\n' + convoHistory
-    state.gamePlanChats[chatKey].push({ role: 'assistant', content: 'Got it! Building your timeline now...' })
-    state.gamePlanChatLoading = false
-    state.gamePlanModal = { ...state.gamePlanModal, targetTime, notes: convoNotes, generating: true }
-    render()
-    var { slot: gpSlot, date: gpDate, recipeId: gpRid } = state.gamePlanModal
-    let gpResult = null
-    try {
-      gpResult = await generateGamePlan(gpSlot, targetTime, gpDate, gpRid, convoNotes)
-    } catch(e) {
-      console.error('gp generate error:', e)
-    }
-    var finalResult = gpResult || [{ time: '?', step: 'Could not generate — check connection and try again.' }]
-    state.gamePlanResult = finalResult
-    if (state.gamePlanModal) state.gamePlanModal = { ...state.gamePlanModal, result: finalResult, view: 'result', generating: false, targetTime }
-    var key = state.gamePlanModal.date + '-' + state.gamePlanModal.slot
-    state.savedGamePlans[key] = { ...state.gamePlanModal }
-    state.gamePlanTab = 'ingredients'
-    state.gamePlanCheckedIngs = new Set()
-    saveGamePlanToDb()
-    render()
-    return
-  }
-
-  try {
-    var { slot, targetTime, result, date: gpDate } = state.gamePlanModal || {}
-    var hasResult = !!result
-    let system
-    if (hasResult) {
-      system = 'You are a cooking timeline assistant helping the user refine their cooking plan. Discuss changes conversationally — timing shifts, reordering steps, adjusting for new constraints. When you have agreed on what to change, tell them to tap the \'📋 Generate the plan now\' button at the bottom of this chat to rebuild with all the changes. Never mention a Redo button. Be brief and practical.'
-    } else {
-      var gpRecipes = buildGpRecipeContext(slot, gpDate)
-      var recipeCtx = gpRecipes.map(r => {
-        var pt = r.recipe?.prepTime
-        var ptStr = pt ? ' (' + pt.active_min + ' min active' + (pt.passive_min > 0 ? ', ' + pt.passive_min + ' min passive' : '') + ')' : ''
-        var ingPreview = r.recipe?.ingredients ? r.recipe.ingredients.split('\n').slice(0,5).join(', ') : ''
-        return r.name + ptStr + (ingPreview ? ' — ' + ingPreview : '')
-      }).join('\n')
-      var mealTime = state.gamePlanModal?.targetTime || targetTime || (slot === 'Lunch' ? '12:30 PM' : '7:00 PM')
-      var nowStr = new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true })
-      system = 'You are a friendly cooking assistant helping plan a meal.' +
-        ' CURRENT TIME: ' + nowStr + '.' +
-        ' TARGET: ' + (slot||'Dinner') + ' served at ' + mealTime + ' — this is fixed. The final step of the plan must land at ' + mealTime + '.' +
-        (recipeCtx ? ' RECIPES: ' + recipeCtx + '.' : '') +
-        ' RULES: (1) Ingredients are already on hand — never ask about this. (2) Always work backwards from ' + mealTime + ' so everything is hot and fresh at serving time. (3) The user may have time gaps — e.g. free now for an hour, then back at 5pm. Accept and factor these in.' +
-        ' FLOW: Ask one or two questions to understand their schedule. Once you have enough info, propose a rough draft timeline in plain conversational English — e.g. "Here\'s what I\'m thinking: chop the veg now 2–3pm, back at 5pm to start the chicken, sauce simmering by 5:30, everything on the table at ' + mealTime + '. Sound right?" — then ask if they want to adjust anything or are ready to generate. Keep the draft brief, no bullet points, just a natural sentence or two.' +
-        ' Only after they confirm or tweak, tell them to say "generate it" or tap the button.'
-    }
-    var messages = state.gamePlanChats[chatKey].map(m => ({ role: m.role, content: m.content }))
-    var resp = await fetch('/api/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messages, system, max_tokens: 400 })
-    })
-    if (!resp.ok) throw new Error('API error ' + resp.status)
-    var data = await resp.json()
-    var reply = data.content?.[0]?.text || 'Sorry, something went wrong.'
-    state.gamePlanChats[chatKey].push({ role: 'assistant', content: reply })
-  } catch(e) {
-    console.error('gp chat error:', e)
-    state.gamePlanChats[chatKey].push({ role: 'assistant', content: 'Something went wrong (' + e.message + ') — try again.' })
-  }
-  state.gamePlanChatLoading = false
-  render()
-  setTimeout(() => {
-    var el = document.getElementById('gp-chat-messages')
-    if (el) el.scrollTop = el.scrollHeight
-    document.getElementById('gp-chat-input')?.focus()
-  }, 50)
-  saveGamePlanToDb()
+  if (!text || !text.trim() || state.gamePlanChatLoading || !state.gamePlanModal) return
+  gpSyncEatTimeField()
+  var key = gpChatKey()
+  if (!state.gamePlanChats[key]) state.gamePlanChats[key] = []
+  state.gamePlanChats[key].push({ role: 'user', content: text.trim() })
+  await gpTurn(false)
 }
 
 // Context for the Log tab AI Coach. Reads the same sources the charts use:
